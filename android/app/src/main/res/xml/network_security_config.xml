@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow HTTP for the Tafaseel server only. Everything else
+         remains HTTPS-required. Belt-and-braces with usesCleartextTraffic
+         in the manifest — older Android versions read one or the other. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">100.90.158.29</domain>
+        <domain includeSubdomains="false">192.168.1.183</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
