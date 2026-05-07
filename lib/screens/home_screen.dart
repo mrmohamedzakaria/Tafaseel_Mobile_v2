@@ -74,37 +74,51 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // The push runs first because the user's local edits are the
     // most precious data; we want them safe on the server even if
     // the pull half fails. Both are single-flight inside SyncService.
-    // Online state — drives the offline banner.
-    // Auto-PULL on reconnect was removed (user request: don't pull
-    // unless explicitly asked). We still push pending ops because
-    // those are local edits the user confirmed; they need to land on
-    // the server eventually.
+    // Online state — drives the offline banner + auto-sync on reconnect.
+    // Reconnect = transition false→true. We trigger BOTH directions:
+    //   • pushPending() — drain anything the user saved offline (local
+    //     edits are precious; must land on server first)
+    //   • _pullSnapshotSilent() — get whatever happened on other devices
+    // Both single-flight inside SyncService; pull is silent and cheap
+    // (~1KB on no-change) thanks to rowversion delta sync.
     _isOnline = ConnectivityService.instance.isOnline;
     _connSub = ConnectivityService.instance.onlineStream.listen((online) {
       if (!mounted) return;
       final wasOffline = !_isOnline;
       setState(() => _isOnline = online);
       if (online && wasOffline) {
-        Future.microtask(_pushPending);
+        Future.microtask(() async {
+          await _pushPending();
+          await _pullSnapshotSilent();
+        });
       }
     });
-    // Push timer — drains pending ops every 30s. Stays because pending
-    // ops are local data that MUST reach the server (it's not a "sync",
-    // it's a delivery of operations the user already confirmed).
+    // Push timer — drains pending ops every 30 s.
     _pushTimer = Timer.periodic(const Duration(seconds: 30), (_) => _pushPending());
-    // Pull timer was REMOVED. The user asked not to do periodic full
-    // snapshot pulls — they press the 🔄 button when they want fresh
-    // data from the server.
-    Future.microtask(_pushPending);
+    // Pull timer — silent rowversion delta every 2 min while the app
+    // is in the foreground. Each call is ~200ms / ~1KB on no-change,
+    // so the user never notices it. Keeps the UI fresh without making
+    // the user press 🔄.
+    _pullTimer = Timer.periodic(const Duration(minutes: 2),
+        (_) => _pullSnapshotSilent());
+    // Initial kicks: push first (user data has priority), then pull.
+    Future.microtask(() async {
+      await _pushPending();
+      await _pullSnapshotSilent();
+    });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // App returns to foreground — kick a push only. Auto-PULL was
-    // removed at user request. The 🔄 button is the only way the
-    // user gets fresh server data.
+    // App returns to foreground — push pending ops, then silent pull.
+    // Pull is debounced inside SyncService (skips if last successful
+    // pull was <30s ago) so opening + resume + timer all stacking up
+    // doesn't hammer the server.
     if (state == AppLifecycleState.resumed) {
-      _pushPending();
+      Future.microtask(() async {
+        await _pushPending();
+        await _pullSnapshotSilent();
+      });
     }
   }
 
@@ -204,6 +218,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() => _error = 'تعذّرت المزامنة: $e');
     } finally {
       if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  /// Silent background pull — fires on resume + reconnect + 2-min timer.
+  /// Skips entirely if a successful pull happened in the last 30 s
+  /// (debounce so stacked triggers don't hammer the server).
+  ///
+  /// "Silent" = no spinner, no progress text, no SnackBar; the home
+  /// view simply refreshes from local DB once new data lands. The user
+  /// only notices when something actually changed (counter ticks up,
+  /// new customer appears, etc.).
+  Future<void> _pullSnapshotSilent() async {
+    if (_refreshing) return;
+    if (SyncService.instance.isPullDebounced()) return;
+    if (!mounted) return;
+    try {
+      await SyncService.instance.pullSnapshot(silent: true);
+      if (mounted) await _loadCached();
+    } catch (_) {
+      // Background pulls swallow errors silently — the next attempt
+      // (timer / resume) will retry. Surfacing every transient network
+      // hiccup as an error banner would be UI noise.
     }
   }
 

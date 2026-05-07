@@ -179,7 +179,7 @@ class _NewInvoiceScreenState extends State<NewInvoiceScreen> {
   Future<void> _addLine() async {
     final added = await showDialog<_Line>(
       context: context,
-      builder: (_) => const _ItemPickerDialog(),
+      builder: (_) => _ItemPickerDialog(accId: widget.accId),
     );
     if (added != null) {
       setState(() => _lines.add(added));
@@ -191,7 +191,7 @@ class _NewInvoiceScreenState extends State<NewInvoiceScreen> {
     final ln = _lines[index];
     final edited = await showDialog<_Line>(
       context: context,
-      builder: (_) => _ItemPickerDialog(initial: ln),
+      builder: (_) => _ItemPickerDialog(initial: ln, accId: widget.accId),
     );
     if (edited != null) {
       setState(() => _lines[index] = edited);
@@ -685,7 +685,13 @@ class _ItemPickerDialog extends StatefulWidget {
   /// the existing line; saving returns a fresh _Line so the caller
   /// can replace the index.
   final _Line? initial;
-  const _ItemPickerDialog({this.initial});
+
+  /// Customer being invoiced — used to look up "last price this
+  /// customer paid for this item" so we can pre-fill the price field
+  /// instead of falling back to the catalog default.
+  final int accId;
+
+  const _ItemPickerDialog({required this.accId, this.initial});
 
   @override
   State<_ItemPickerDialog> createState() => _ItemPickerDialogState();
@@ -697,6 +703,12 @@ class _ItemPickerDialogState extends State<_ItemPickerDialog> {
   final _priceCtl = TextEditingController();
   Map<String, Object?>? _selected;
   List<Map<String, Object?>> _matches = const [];
+
+  /// Cached last-sale info for the currently-selected item — drives
+  /// the "آخر سعر بيع: X · YYYY/MM/DD" hint shown under the price
+  /// field. Null = no prior sale of this item to this customer.
+  double? _lastPrice;
+  int?    _lastDateInt;
 
   @override
   void initState() {
@@ -712,8 +724,33 @@ class _ItemPickerDialogState extends State<_ItemPickerDialog> {
       };
       _qtyCtl.text = init.qty.toString();
       _priceCtl.text = init.price.toStringAsFixed(2);
+      // Edit mode: look up the historical last price for the hint
+      // (we don't override the existing line's price).
+      _loadLastPrice(init.itemId, autofill: false);
     }
     _searchCtl.addListener(_onSearch);
+  }
+
+  /// Look up `customer_item_last_prices` for (widget.accId, itemId).
+  /// `autofill: true` (called when picking a new item) overwrites the
+  /// price field; `autofill: false` (edit mode) only populates the
+  /// hint. The hint is shown either way when a prior price exists.
+  Future<void> _loadLastPrice(int itemId, {required bool autofill}) async {
+    final row = await LocalDb.instance.lastPriceFor(widget.accId, itemId);
+    if (!mounted) return;
+    if (row == null) {
+      setState(() { _lastPrice = null; _lastDateInt = null; });
+      return;
+    }
+    final price = (row['price'] as num?)?.toDouble() ?? 0;
+    final date  = (row['date_int'] as num?)?.toInt();
+    setState(() {
+      _lastPrice = price;
+      _lastDateInt = date;
+      if (autofill && price > 0) {
+        _priceCtl.text = price.toStringAsFixed(2);
+      }
+    });
   }
 
   @override
@@ -747,11 +784,29 @@ class _ItemPickerDialogState extends State<_ItemPickerDialog> {
       _selected = row;
       _matches = const [];
       _searchCtl.text = '';
+      // Provisional fill: catalog price. _loadLastPrice below may
+      // overwrite this with the customer's last paid price (which is
+      // what the salesperson actually wants 90% of the time).
       if (_priceCtl.text.isEmpty) {
         _priceCtl.text = ((row['price'] as num?)?.toDouble() ?? 0).toStringAsFixed(2);
       }
       if (_qtyCtl.text.isEmpty) _qtyCtl.text = '1';
+      _lastPrice = null;
+      _lastDateInt = null;
     });
+    final itemId = (row['item_id'] as num?)?.toInt() ?? 0;
+    if (itemId > 0) {
+      _loadLastPrice(itemId, autofill: true);
+    }
+  }
+
+  /// Convert int date YYYYMMDD → "YYYY/MM/DD" for the last-price hint.
+  String _fmtDateInt(int d) {
+    if (d <= 0) return '';
+    final y = d ~/ 10000;
+    final m = (d ~/ 100) % 100;
+    final day = d % 100;
+    return '$y/${m.toString().padLeft(2, '0')}/${day.toString().padLeft(2, '0')}';
   }
 
   void _confirm() {
@@ -915,6 +970,48 @@ class _ItemPickerDialogState extends State<_ItemPickerDialog> {
               ),
             ],
           ),
+          // "Last sale" hint under the price row — only shows when
+          // we have a cached prior sale of this item to this customer.
+          // Tap to reuse: copies the historical price into the field
+          // (handy if the user already started typing a custom value
+          // and wants to revert).
+          if (_lastPrice != null && _lastPrice! > 0) ...[
+            const SizedBox(height: 6),
+            InkWell(
+              onTap: () {
+                setState(() {
+                  _priceCtl.text = _lastPrice!.toStringAsFixed(2);
+                });
+              },
+              borderRadius: BorderRadius.circular(6),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFF7E0),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: const Color(0xFFFFD54F)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.history, size: 16,
+                        color: Color(0xFF8D6E00)),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'آخر سعر بيع لهذا العميل: ${_lastPrice!.toStringAsFixed(2)}'
+                        '${_lastDateInt != null && _lastDateInt! > 0 ? ' · ${_fmtDateInt(_lastDateInt!)}' : ''}',
+                        style: const TextStyle(
+                            fontSize: 12.5,
+                            color: Color(0xFF8D6E00),
+                            fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Row(
             children: [

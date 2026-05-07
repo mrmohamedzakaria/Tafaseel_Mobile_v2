@@ -51,8 +51,13 @@ class SyncService {
   ///       delete-then-insert per acc_id corrupted by replacing the
   ///       customer's full cache with just the 1-2 changed rows).
   ///       Devices on v=2 may have corrupted statement caches → wipe.
+  ///   4 — adds customer_item_last_prices block. Existing devices on
+  ///       v=3 have an empty last_prices table (the schema migration
+  ///       creates it but doesn't populate). Forcing a full sync here
+  ///       is the simplest way to populate it; the cost (~5MB once)
+  ///       is acceptable.
   static const String _kSyncDataVersion = 'sync_data_version';
-  static const String _expectedSyncDataVersion = '3';
+  static const String _expectedSyncDataVersion = '4';
 
   // Notifier so screens can rebuild when sync state changes (counts,
   // confirmations). Kept as a simple StreamController to avoid pulling
@@ -94,13 +99,33 @@ class SyncService {
 
   Future<SnapshotResult>? _pullInFlight;
 
-  Future<SnapshotResult> pullSnapshot() async {
+  /// Triggers a sync.
+  ///
+  /// `silent: true` (background auto-pulls): no progress text shown to
+  /// the user, no banner update unless something actually changed. Used
+  /// for app-resume + periodic foreground polls — rowversion deltas are
+  /// cheap (~200ms / 1KB on no-change), so we can run them invisibly.
+  ///
+  /// `silent: false` (default — manual 🔄 press): shows the spinner,
+  /// progress text, and updates the banner even on "no changes" so the
+  /// user gets explicit feedback that the sync ran.
+  Future<SnapshotResult> pullSnapshot({bool silent = false}) async {
     final inFlight = _pullInFlight;
     if (inFlight != null) return inFlight;
-    final fut = _doPullSnapshot();
+    final fut = _doPullSnapshot(silent: silent);
     _pullInFlight = fut;
     try { return await fut; }
     finally { _pullInFlight = null; }
+  }
+
+  /// Last successful pull's wall-clock — used to debounce auto-pulls so
+  /// we don't hit the server multiple times in a row when foreground
+  /// triggers stack (e.g., resume + timer firing within seconds).
+  DateTime? _lastSuccessfulPull;
+  bool isPullDebounced({Duration window = const Duration(seconds: 30)}) {
+    final last = _lastSuccessfulPull;
+    if (last == null) return false;
+    return DateTime.now().difference(last) < window;
   }
 
   /// Single-call rowversion delta sync (v2):
@@ -116,7 +141,7 @@ class SyncService {
   /// + faster for the common case (no changes ⇒ ~200ms).
   static const int _bulkBatchSize = 50;  // legacy, unused by v2
 
-  Future<SnapshotResult> _doPullSnapshot() async {
+  Future<SnapshotResult> _doPullSnapshot({bool silent = false}) async {
     final user = await AuthService.instance.currentUser();
     if (user == null) {
       throw ApiException('no_user', 'لا يوجد مستخدم نشط');
@@ -135,6 +160,8 @@ class SyncService {
       dev.log('[sync] migration: data version $savedVer → '
               '$_expectedSyncDataVersion. Wiping watermarks + mirrors.',
           name: 'tafaseel');
+      // Migrations always show progress — they take long enough that
+      // silent execution would feel like a hang to the user.
       _setProgress('تحديث آليّة المزامنة...');
       await LocalDb.instance.setMeta(_kSinceAcc, '');
       await LocalDb.instance.setMeta(_kSinceAm, '');
@@ -157,7 +184,15 @@ class SyncService {
         (sinceOper == null || sinceOper.isEmpty);
 
     try {
-      _setProgress(isFirstSync
+      // Silent runs skip ALL progress updates — a 200ms delta call
+      // shouldn't paint a banner that flickers on screen and disappears.
+      // We still mutate progress.value=null in the finally block so any
+      // banner from a prior loud run gets cleared.
+      void show(String? text, {double? percent}) {
+        if (silent) return;
+        _setProgress(text, percent: percent);
+      }
+      show(isFirstSync
           ? 'جاري التحميل من السيرفر...'
           : 'جاري جلب التحديثات...', percent: 0.05);
       final resp = await ApiClient.instance.snapshotV2(
@@ -167,7 +202,7 @@ class SyncService {
         sinceItem: sinceItem,
         sinceOper: sinceOper,
       );
-      _setProgress('استلام البيانات...', percent: 0.30);
+      show('استلام البيانات...', percent: 0.30);
 
       // ═══ DB-switch detection ═════════════════════════════════════
       // Server signals when the watermark exceeds its own MAX(rowversion)
@@ -175,6 +210,8 @@ class SyncService {
       // don't linger in cached_statements / invoices / invoice_lines.
       final dbChanged = resp['db_changed'] == true;
       if (dbChanged) {
+        // DB-switch is loud regardless of silent flag — the user must
+        // see this because it explains why their cache just got wiped.
         _setProgress('تم تبديل قاعدة البيانات — تنظيف الكاش القديم...');
         await LocalDb.instance.wipeMirrors();
       }
@@ -200,19 +237,32 @@ class SyncService {
           .toList();
 
       if (customers.isNotEmpty) {
-        _setProgress('حفظ ${customers.length} عميل...', percent: 0.45);
+        show('حفظ ${customers.length} عميل...', percent: 0.45);
         await LocalDb.instance.upsertCustomers(customers);
       }
       if (items.isNotEmpty) {
-        _setProgress('حفظ ${items.length} صنف...', percent: 0.60);
+        show('حفظ ${items.length} صنف...', percent: 0.60);
         await LocalDb.instance.upsertItems(items);
       }
       // Defaults + discounts ship full every time (tiny tables).
       await LocalDb.instance.upsertDefaults(defaults);
       await LocalDb.instance.upsertItemDiscounts(discounts);
 
+      // Last-sale prices per (customer, item). On first sync (and
+      // db_changed) the server ships every pair → replaceAll: true so
+      // we start clean. On delta the server only ships pairs whose
+      // backing invoice changed → row-by-row REPLACE keeps the rest.
+      final lastPrices = ((resp['customer_item_last_prices'] as List?) ?? const [])
+          .cast<Map<String, dynamic>>();
+      if (lastPrices.isNotEmpty || isFirstSync || dbChanged) {
+        await LocalDb.instance.upsertCustomerItemLastPrices(
+          lastPrices,
+          replaceAll: isFirstSync || dbChanged,
+        );
+      }
+
       if (operations.isNotEmpty) {
-        _setProgress('حفظ ${operations.length} عمليّة...', percent: 0.75);
+        show('حفظ ${operations.length} عمليّة...', percent: 0.75);
         // Filter to invoice/return only — sanads (101) + discount
         // vouchers (132) don't go in the invoices mirror, but we still
         // get them in `operations` for the audit/origin trail. We keep
@@ -224,7 +274,7 @@ class SyncService {
         await LocalDb.instance.upsertInvoices(salesAndReturns);
       }
       if (invoiceLines.isNotEmpty) {
-        _setProgress('حفظ ${invoiceLines.length} سطر فاتورة...',
+        show('حفظ ${invoiceLines.length} سطر فاتورة...',
             percent: 0.90);
         await LocalDb.instance.upsertInvoiceLines(invoiceLines);
       }
@@ -235,8 +285,7 @@ class SyncService {
       // grouping the `movements` list. Anything not affected stays
       // cached as-is — which is exactly the delta-correctness property.
       if (affectedAccIds.isNotEmpty) {
-        _setProgress(
-            'تحديث كشوف ${affectedAccIds.length} عميل...');
+        show('تحديث كشوف ${affectedAccIds.length} عميل...');
         final byAcc = <String, dynamic>{};
         // Build a map: acc_id (str) → {movements: [...], totals: {...}}.
         final perAcc = <int, List<Map<String, dynamic>>>{};
@@ -335,19 +384,28 @@ class SyncService {
       }
 
       // Summary banner under the home header.
+      //
+      // Silent (background) pulls update the banner ONLY when something
+      // changed — empty pulls leave the prior summary alone so the user
+      // doesn't see "لا تحديثات" flicker every 2 minutes.
+      //
+      // Loud pulls (manual 🔄 press) always update so the user gets
+      // explicit feedback that the sync ran.
+      final hadChanges = customers.isNotEmpty || items.isNotEmpty
+          || operations.isNotEmpty || affectedAccIds.isNotEmpty;
       if (isFirstSync || dbChanged) {
         lastSummary.value =
             '${customers.length} عميل · ${items.length} صنف · '
             '${operations.length} عمليّة · ${affectedAccIds.length} كشف';
-      } else if (operations.isNotEmpty || customers.isNotEmpty
-          || items.isNotEmpty) {
+      } else if (hadChanges) {
         lastSummary.value =
             'تحديث: ${operations.length} عمليّة · '
             '${customers.length} عميل';
-      } else {
+      } else if (!silent) {
         lastSummary.value = 'لا تحديثات';
       }
 
+      _lastSuccessfulPull = DateTime.now();
       _emit(SyncEvent.snapshotApplied);
       return SnapshotResult(
         customerCount: customers.length,
@@ -358,6 +416,8 @@ class SyncService {
         isFull: isFirstSync || dbChanged,
       );
     } finally {
+      // Always clear progress on exit — even silent runs may have set
+      // text via the dbChanged branch (which shows regardless of silent).
       _setProgress(null);
     }
   }

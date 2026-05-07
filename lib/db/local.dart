@@ -276,6 +276,24 @@ class LocalDb {
     ''');
     batch.execute('CREATE INDEX idx_lines_item ON invoice_lines(item_id)');
 
+    // Last sale price per (customer, item) — populated from
+    // /sync/snapshot/v2's customer_item_last_prices block. The new-
+    // invoice screen reads this when the salesperson picks an item
+    // and pre-fills the price field with whatever this customer
+    // last paid for it (instead of the catalog default).
+    batch.execute('''
+      CREATE TABLE customer_item_last_prices (
+        acc_id INTEGER NOT NULL,
+        item_id INTEGER NOT NULL,
+        price REAL NOT NULL,
+        date_int INTEGER NOT NULL,
+        oper_code INTEGER,
+        PRIMARY KEY (acc_id, item_id)
+      )
+    ''');
+    batch.execute(
+        'CREATE INDEX idx_last_price_item ON customer_item_last_prices(item_id)');
+
     await batch.commit(noResult: true);
   }
 
@@ -378,6 +396,23 @@ class LocalDb {
         // sqlite throws if the column exists already (e.g. fresh
         // install path went through onCreate). Safe to swallow.
       }
+    }
+    if (from < 6) {
+      // v5 → v6: customer_item_last_prices for "last price for this
+      // customer × this item" auto-fill on the invoice screen.
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS customer_item_last_prices (
+          acc_id INTEGER NOT NULL,
+          item_id INTEGER NOT NULL,
+          price REAL NOT NULL,
+          date_int INTEGER NOT NULL,
+          oper_code INTEGER,
+          PRIMARY KEY (acc_id, item_id)
+        )
+      ''');
+      await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_last_price_item '
+          'ON customer_item_last_prices(item_id)');
     }
   }
 
@@ -679,6 +714,50 @@ class LocalDb {
       });
     }
     await batch.commit(noResult: true);
+  }
+
+  /// Upsert last-sale prices. `replaceAll: true` clears the table first
+  /// (used on first-sync / db_changed where the server ships every pair).
+  /// `replaceAll: false` does row-by-row REPLACE so unchanged pairs
+  /// keep their cached entries (used on delta sync where the server
+  /// only ships pairs whose backing invoice changed).
+  Future<void> upsertCustomerItemLastPrices(
+      List<Map<String, dynamic>> rows,
+      {bool replaceAll = false}) async {
+    final dbi = await db;
+    final batch = dbi.batch();
+    if (replaceAll) batch.delete('customer_item_last_prices');
+    for (final r in rows) {
+      batch.insert(
+        'customer_item_last_prices',
+        {
+          'acc_id':    (r['acc_id']   as num?)?.toInt() ?? 0,
+          'item_id':   (r['item_id']  as num?)?.toInt() ?? 0,
+          'price':     (r['price']    as num?)?.toDouble() ?? 0,
+          'date_int':  (r['date_int'] as num?)?.toInt() ?? 0,
+          'oper_code': (r['oper_code'] as num?)?.toInt() ?? 0,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Returns the last price + date this customer paid for this item,
+  /// or null if there's no cached pair (the customer never bought this
+  /// item, or the invoice was created on another device that hasn't
+  /// synced yet). Caller falls back to the catalog price.
+  Future<Map<String, Object?>?> lastPriceFor(int accId, int itemId) async {
+    final dbi = await db;
+    final rows = await dbi.query(
+      'customer_item_last_prices',
+      columns: ['price', 'date_int', 'oper_code'],
+      where: 'acc_id = ? AND item_id = ?',
+      whereArgs: [accId, itemId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first;
   }
 
   // ── read helpers for screens ───────────────────────────────────────
@@ -1040,9 +1119,13 @@ class LocalDb {
       await txn.delete('cached_statements');
       await txn.delete('invoices');
       await txn.delete('invoice_lines');
+      // Last-prices map references acc_ids that won't exist after a
+      // DB switch — drop it so the next snapshot rebuilds the table
+      // from scratch with the new DB's pairs.
+      await txn.delete('customer_item_last_prices');
     });
     dev.log('[db] wipeMirrors: cached_statements + invoices + '
-            'invoice_lines cleared (db_changed signal)',
+            'invoice_lines + last_prices cleared (db_changed signal)',
         name: 'tafaseel');
   }
 

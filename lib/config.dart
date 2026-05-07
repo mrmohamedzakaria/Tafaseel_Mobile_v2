@@ -43,5 +43,9 @@ class AppConfig {
   ///     screen can replicate the web's per-customer immediate-vs-periodic
   ///     discount behaviour (periodic customers get no per-line discount;
   ///     instead the operator issues a "خصم مسموح به" sanad).
-  static const int dbVersion = 5;
+  /// v6: adds customer_item_last_prices — last sale price + date per
+  ///     (acc_id, item_id) pair. The invoice screen reads this when
+  ///     the salesperson picks an item and pre-fills the price field
+  ///     with whatever this customer last paid for it.
+  static const int dbVersion = 6;
 }
